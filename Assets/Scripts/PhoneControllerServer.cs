@@ -50,7 +50,7 @@ public class PhoneControllerServer : MonoBehaviour
     {
         while (incoming.TryDequeue(out var msg))
         {
-            Debug.Log($"Button pressed! Message from page: {msg}");
+            Debug.Log($" Message: {msg}");
             MessageReceived?.Invoke(msg);
         }
     }
@@ -137,59 +137,50 @@ public class PhoneControllerServer : MonoBehaviour
         string accept = Convert.ToBase64String(
             SHA1.Create().ComputeHash(Encoding.ASCII.GetBytes(key + WsMagic)));
 
-        byte[] respBytes = Encoding.UTF8.GetBytes(
+        byte[] handshake = Encoding.UTF8.GetBytes(
             "HTTP/1.1 101 Switching Protocols\r\n" +
             "Upgrade: websocket\r\n" +
             "Connection: Upgrade\r\n" +
             $"Sec-WebSocket-Accept: {accept}\r\n\r\n");
-        stream.Write(respBytes, 0, respBytes.Length);
+        stream.Write(handshake, 0, handshake.Length);
         stream.Flush();
 
         wsClients[client] = stream;
         Debug.Log("Page connected via websocket.");
 
+        var pending = new List<byte>();          // unparsed bytes
+        var rbuf = new byte[8192];
+
         try
         {
             while (running && client.Connected)
             {
-                if (!stream.DataAvailable)
+                // Pull more data off the socket
+                int n = stream.Read(rbuf, 0, rbuf.Length);
+                if (n <= 0) break;               // connection closed
+                for (int i = 0; i < n; i++) pending.Add(rbuf[i]);
+
+                // Parse as many complete frames as the buffer holds
+                while (TryParseFrame(pending, out int opcode, out byte[] payload))
                 {
-                    Thread.Sleep(20);
-                    continue;
-                }
-
-                int opcode = stream.ReadByte();
-                bool masked = (stream.ReadByte() & 0x80) != 0;
-
-                ulong len = (ulong)stream.ReadByte() & 0x7F;
-                if (len == 126) len = (ulong)((stream.ReadByte() << 8) | stream.ReadByte());
-                else if (len == 127)
-                {
-                    len = 0;
-                    for (int i = 0; i < 8; i++) len = (len << 8) | (ulong)(stream.ReadByte() & 0xFF);
-                }
-
-                byte[] mask = new byte[4];
-                if (masked) ReadExactly(stream, mask, 0, 4); // FIXED: use local helper, not stream extension
-
-                var payload = new byte[len];
-                ReadExactly(stream, payload, 0, (int)len);
-                if (masked)
-                    for (int i = 0; i < payload.Length; i++)
-                        payload[i] ^= mask[i % 4];
-
-                switch (opcode)
-                {
-                    case 0x1: // text
-                        incoming.Enqueue(Encoding.UTF8.GetString(payload));
-                        break;
-                    case 0x8: // close
-                        SendFrame(stream, 0x8, payload);
-                        client.Close();
-                        return;
-                    case 0x9: // ping -> pong
-                        SendFrame(stream, 0xA, payload);
-                        break;
+                    switch (opcode)
+                    {
+                        case 0x1:                // text
+                            string msg = Encoding.UTF8.GetString(payload);
+//                            Debug.Log($"WS text ({payload.Length} bytes): {msg}");
+                            incoming.Enqueue(msg);
+                            break;
+                        case 0x8:                // close
+                            SendFrame(stream, 0x8, payload);
+                            client.Close();
+                            return;
+                        case 0x9:                // ping -> pong
+                            SendFrame(stream, 0xA, payload);
+                            break;
+                        default:
+                            Debug.Log($"WS other frame: opcode={opcode}, {payload.Length} bytes");
+                            break;
+                    }
                 }
             }
         }
@@ -198,6 +189,57 @@ public class PhoneControllerServer : MonoBehaviour
         wsClients.TryRemove(client, out _);
         Debug.Log("Page disconnected.");
         client.Close();
+    }
+
+    // Attempts to parse one complete frame from the front of `pending`.
+    // Returns false (and leaves the buffer untouched) if the frame isn't complete yet.
+    bool TryParseFrame(List<byte> pending, out int opcode, out byte[] payload)
+    {
+        opcode = 0; payload = null;
+        int pos = 0;
+
+        if (pending.Count < 2) return false;
+        int b0 = pending[pos++];
+        int b1 = pending[pos++];
+
+        opcode = b0 & 0x0F;
+        int rsv = b0 & 0x70;
+        bool masked = (b1 & 0x80) != 0;
+        ulong len = (ulong)(b1 & 0x7F);
+
+        if (len == 126)
+        {
+            if (pending.Count < pos + 2) return false;
+            len = (ulong)((pending[pos] << 8) | pending[pos + 1]);
+            pos += 2;
+        }
+        else if (len == 127)
+        {
+            if (pending.Count < pos + 8) return false;
+            len = 0;
+            for (int i = 0; i < 8; i++) len = (len << 8) | (ulong)pending[pos + i];
+            pos += 8;
+        }
+
+        if (rsv != 0) throw new InvalidOperationException("Unexpected RSV bits (compressed frame?)");
+
+        byte[] mask = new byte[4];
+        if (masked)
+        {
+            if (pending.Count < pos + 4) return false;
+            for (int i = 0; i < 4; i++) mask[i] = pending[pos + i];
+            pos += 4;
+        }
+
+        if (pending.Count < pos + (int)len) return false;  // wait for the rest of the payload
+
+        payload = new byte[len];
+        for (int i = 0; i < (int)len; i++)
+            payload[i] = (byte)(pending[pos + i] ^ mask[i % 4]);
+
+        // Consume the frame from the buffer
+        pending.RemoveRange(0, pos + (int)len);
+        return true;
     }
 
     // ---------------------------------------------------------------
