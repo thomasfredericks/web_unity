@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unity Button</title>
+<style>
+  body { font-family: sans-serif; display: flex; flex-direction: column;
+         align-items: center; justify-content: center; height: 100vh; margin: 0; }
+  #btn { font-size: 2rem; padding: 1.5rem 3rem; border-radius: 12px;
+         border: none; background: #6d4aff; color: white; cursor: pointer; }
+  #btn:active { background: #5536cc; }
+  #status { margin-top: 1rem; color: gray; }
+</style>
+</head>
+<body>
+  <button id="btn">Press me</button>
+  <div id="status">connecting...</div>
+
+<script>
+  const status = document.getElementById('status');
+
+  // wss if served over https (ngrok), ws otherwise (localhost)
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+
+  ws.onopen = () => status.textContent = "connected";
+  ws.onclose = () => status.textContent = "disconnected";
+  ws.onerror = () => status.textContent = "error";
+
+  document.getElementById('btn').addEventListener('click', () => {
+    if (ws.readyState === WebSocket.OPEN)
+      ws.send(JSON.stringify({ type: "button_press", time: Date.now() }));
+    else
+      status.textContent = "not connected";
+  });
+</script>
+</body>
+</html>
